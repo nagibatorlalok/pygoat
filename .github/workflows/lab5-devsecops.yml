@@ -1,0 +1,88 @@
+name: Lab 5 DevSecOps
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  sast_scan:
+    name: Bandit SAST
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install Bandit
+        run: python -m pip install bandit==1.8.6
+      - name: Scan Python source
+        run: bandit -ll -ii -r . -f json -o bandit-report.json
+      - name: Upload Bandit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bandit-findings
+          path: bandit-report.json
+          if-no-files-found: error
+
+  image_scan:
+    name: Docker Scout image scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build PyGoat
+        run: docker build -t pygoat-lab5:ci .
+      - name: Scan the local image
+        uses: docker/scout-action@v1.15.1
+        with:
+          dockerhub-user: ${{ secrets.DOCKERHUB_USERNAME }}
+          dockerhub-password: ${{ secrets.DOCKERHUB_PASSWORD }}
+          image: local://pygoat-lab5:ci
+          command: quickview,cves
+          only-severities: critical,high
+          sarif-file: scout-report.sarif
+          exit-code: true
+      - name: Upload Scout report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-scout-findings
+          path: scout-report.sarif
+          if-no-files-found: error
+
+  dast_scan:
+    name: Passive HTTP response audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and start PyGoat on loopback
+        run: |
+          docker build -t pygoat-lab5:ci .
+          docker run --detach --rm --name pygoat-lab5 \
+            --publish 127.0.0.1:8000:8000 pygoat-lab5:ci
+      - name: Initialize the disposable database
+        run: docker exec pygoat-lab5 python manage.py migrate --noinput
+      - name: Wait for the sign-in page
+        run: |
+          curl --fail --silent --show-error --retry 15 --retry-all-errors \
+            --retry-delay 2 --retry-max-time 45 --max-time 5 \
+            http://127.0.0.1:8000/login/ --output /dev/null
+      - name: Inspect response headers
+        run: python .github/scripts/audit_response_headers.py 8000 dast-report.json
+      - name: Upload passive audit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dast-findings
+          path: dast-report.json
+          if-no-files-found: error
+      - name: Stop PyGoat
+        if: always()
+        run: |
+          if docker container inspect pygoat-lab5 >/dev/null 2>&1; then
+            docker stop pygoat-lab5
+          fi
